@@ -1,15 +1,15 @@
 """
-UZB Donate — BOT + API (Render uchun). Sayt (Vercel) alohida.
+UZB Donate — SAYT + BOT + API, hammasi BITTA main.py da.
+Alohida hosting/Vercel kerak emas: sayt shu serverning o'zidan beriladi.
 
-Render -> Environment Variables:
-    BOT_TOKEN    = @BotFather tokeni
-    ADMIN_IDS    = admin raqamli ID (vergul bilan bir nechta)
-    WEBAPP_URL   = Vercel sayt manzili, masalan https://mening-saytim.vercel.app
-    CARD         = karta raqami
-    PYTHON_VERSION = 3.12.7
-    DB_PATH      = (ixtiyoriy) doimiy disk yo'li, masalan /data/donate.db
-Build Command: pip install -r requirements.txt
-Start Command: python main.py
+Render:  Build: pip install -r requirements.txt   |   Start: python main.py
+Environment Variables:
+    BOT_TOKEN       = @BotFather tokeni
+    ADMIN_IDS       = admin raqamli ID (vergul bilan bir nechta)
+    CARD            = karta raqami
+    PYTHON_VERSION  = 3.12.7
+    WEBAPP_URL      = (Render'da KERAK EMAS — avtomatik olinadi. Boshqa hostingda domen: https://...)
+    DB_PATH         = (ixtiyoriy) doimiy disk yo'li, masalan /data/donate.db
 """
 import asyncio, hashlib, hmac, json, os, random, re, shutil, sqlite3, time
 from datetime import datetime, timedelta, timezone
@@ -22,9 +22,17 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo)
 
-TOKEN = os.getenv("BOT_TOKEN", "9298225086:AAEUwbt9ZyyZ4g2ZLolVMPvvXyb1nqKkVD4")
+# .env faylni o'qish (lokal sinov uchun; Render'da Environment ishlatiladi)
+if os.path.exists(".env"):
+    for _l in open(".env", encoding="utf-8"):
+        _l = _l.strip()
+        if _l and not _l.startswith("#") and "=" in _l:
+            _k, _v = _l.split("=", 1)
+            os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
+
+TOKEN = os.getenv("BOT_TOKEN", "")
 ADMINS = [int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x]
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://uzbgamedonate.vercel.app/").rstrip("/")     # Vercel sayt manzili
+WEBAPP_URL = (os.getenv("WEBAPP_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")  # Render o'zi beradi
 ORIGIN = os.getenv("ALLOWED_ORIGIN", WEBAPP_URL or "*")   # CORS: saytga ruxsat
 CARD = os.getenv("CARD", "9860 0000 0000 0000")
 DB_PATH = os.getenv("DB_PATH", "donate.db")
@@ -325,6 +333,347 @@ async def health(_):
     return web.Response(text="UZB Donate bot ishlayapti ✅")
 
 
+# ------------------------------------------------------------ SAYT (frontend)
+SITE_HTML = r"""<!doctype html>
+<html lang="uz">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0c0a1c">
+  <title>UZB Donate</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app"><div class="card center">Yuklanmoqda…</div></div>
+
+  <div class="sheet" id="sheet">
+    <div class="sheet-body">
+      <div class="grab"></div>
+      <div id="sheetContent"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="script.js"></script>
+</body>
+</html>
+"""
+SITE_CSS = r""":root{
+  --bg:#0c0a1c; --glass:rgba(255,255,255,.07); --line:rgba(255,255,255,.15);
+  --text:#fff; --muted:#b9b3d9; --accent:#7c5cf0; --ok:#6ee7a0; --bad:#ff7a8a;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0}
+body{
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--text);
+  background:radial-gradient(circle at 15% 0,#2d1560 0,transparent 55%),
+             radial-gradient(circle at 100% 40%,#3a0f45 0,transparent 45%),var(--bg);
+  min-height:100vh;padding:14px 14px calc(40px + env(safe-area-inset-bottom));
+  padding-top:calc(14px + env(safe-area-inset-top));
+}
+#app{max-width:520px;margin:0 auto}
+.center{text-align:center;color:var(--muted)}
+
+.card{background:var(--glass);border:1px solid var(--line);border-radius:18px;padding:16px;backdrop-filter:blur(10px)}
+.hero{background:linear-gradient(135deg,#8b3dff,#e0287a);border:0}
+.hero .sub{color:#f1e9ff}
+.top{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.big{font-size:44px;font-weight:800;line-height:1.1;margin-top:6px}
+.big small{font-size:18px;font-weight:600;opacity:.85}
+h3{margin:20px 2px 10px;font-size:15px;color:#e8e3ff}
+.sub{color:var(--muted);font-size:12px}
+
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.g3{grid-template-columns:repeat(3,1fr)}
+.item{cursor:pointer;transition:transform .12s,border-color .12s}
+.item:active{transform:scale(.97)}
+.item:hover{border-color:#a78bfa}
+.item b{display:block;font-size:16px;margin-top:2px}
+.ic{width:44px;height:44px;border-radius:13px;display:grid;place-items:center;font-size:22px;font-weight:800;
+    margin-bottom:10px;background:linear-gradient(135deg,#ff7a45,#f5a623)}
+.ic.pink{background:linear-gradient(135deg,#ff4d8d,#8b5cf6)}
+.ic.blue{background:linear-gradient(135deg,#4f7cff,#8b5cf6)}
+.ic.green{background:linear-gradient(135deg,#1fb561,#0f8a48)}
+.ic.card-ic{background:linear-gradient(135deg,#ffc83d,#ff9f1a)}
+.wide{margin-bottom:10px;background:linear-gradient(135deg,rgba(124,92,240,.35),rgba(255,255,255,.05))}
+.wide b{font-size:26px;letter-spacing:.5px}
+
+.btn{width:100%;padding:14px;border:0;border-radius:14px;font-weight:700;font-size:15px;color:#fff;
+     background:var(--accent);margin-top:10px;cursor:pointer}
+.btn.green{background:linear-gradient(#1a9b4b,#107a38)}
+.btn.ghost{background:var(--glass);border:1px solid var(--line)}
+.btn.sm{width:auto;padding:9px 16px;margin:0;background:rgba(255,255,255,.22)}
+.btn:disabled{opacity:.5}
+
+.sheet{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:flex-end;z-index:20}
+.sheet.open{display:flex}
+.sheet-body{background:#15112e;border-radius:24px 24px 0 0;padding:10px 16px calc(20px + env(safe-area-inset-bottom));
+            width:100%;max-width:520px;margin:0 auto;max-height:90vh;overflow:auto;animation:up .2s ease-out}
+@keyframes up{from{transform:translateY(40px);opacity:0}to{transform:none;opacity:1}}
+.grab{width:46px;height:4px;border-radius:4px;background:var(--line);margin:0 auto 14px}
+.head{display:flex;gap:12px;align-items:center;margin-bottom:14px}
+.head .ic{margin:0}.head b{font-size:20px}
+
+.opt{text-align:center;padding:12px 4px}
+.opt b{font-size:15px}.opt .sub{display:block;margin-top:3px}
+.opt.emoji span{font-size:34px;display:block}
+
+input{width:100%;padding:13px;border-radius:12px;border:1px solid var(--line);background:var(--glass);
+      color:#fff;font-size:16px;margin-top:6px;outline:none}
+input:focus{border-color:#a78bfa}
+label{display:block;margin-top:12px;font-size:14px}
+.row{display:flex;justify-content:space-between;align-items:center;padding:6px 0;gap:10px}
+.good{color:var(--ok)}.bad{color:var(--bad)}
+.tag{font-size:12px;padding:5px 10px;border-radius:10px;white-space:nowrap}
+.tag.ok{background:#1f6f3d}.tag.no{background:#6b2230;color:#ffb3bd}.tag.pending{background:#6b5a1f}
+.tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:6px}
+.tabs .btn{margin:0}
+.link{word-break:break-all;font-size:14px}
+
+.toast{position:fixed;left:50%;bottom:30px;transform:translateX(-50%) translateY(20px);background:#241d4d;border:1px solid var(--line);
+       padding:12px 18px;border-radius:14px;opacity:0;pointer-events:none;transition:.25s;z-index:30;max-width:90%;text-align:center}
+.toast.show{opacity:1;transform:translateX(-50%)}
+"""
+SITE_JS = r"""/* ============ SOZLAMA ============
+   API_URL: bot/server manzili (masalan "https://xxxx.trycloudflare.com").
+   Sayt va API bir domenda bo'lsa, bo'sh qoldiring: "".
+=================================== */
+const API_URL = "";   // sayt va bot bir serverda — bo'sh qoladi
+
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+const DEMO = !tg || !tg.initData;   // Telegramdan tashqarida ochilsa — namuna (demo) rejim
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fm = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " ") + " so'm";
+let S = null;       // server holati
+let curKind = "robux";
+
+/* ---------- demo ma'lumot (faqat dizaynni ko'rish uchun) ---------- */
+const DEMO_DATA = {
+  user: { id: 123456789, name: "Demo Foydalanuvchi", username: "demo_user", balance: 0, ref_balance: 0 },
+  payments: [], orders: [], refs: 0,
+  ref_link: "https://t.me/your_bot?start=ref123456789",
+  support: "Guest5214", card: "9860 0000 0000 0000",
+  catalog: {
+    robux: { 80: 14000, 160: 28000, 200: 36000, 240: 42000, 320: 56000, 500: 67000, 1000: 130000, 1500: 197000, 2000: 257000, 2500: 325000, 3000: 385000, 3500: 450000, 4000: 510000, 4500: 575000, 5250: 622000, 11000: 1290000, 24000: 2560000 },
+    robux_code: { 50: 14000, 100: 27000, 275: 45000, 360: 55000, 555: 75000, 1000: 140000, 2500: 330000, 5250: 650000, 11000: 1290000 },
+    stars: [50, 75, 100, 150, 250, 350, 500, 750, 1000, 1500, 2500, 5000],
+    premium: { 3: 160000, 6: 222000, 12: 403000 },
+    gifts: [["💝", 15], ["🧸", 15], ["🎁", 25], ["🌹", 25], ["🎂", 50], ["💐", 50], ["🚀", 50], ["🍾", 50], ["🏆", 100], ["💍", 100], ["💎", 100]]
+      .map(([e, s]) => ({ e, s, price: s * 190 })),
+    star_price: 200
+  }
+};
+
+/* ---------- yordamchilar ---------- */
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("show"), 2600);
+}
+function openS(html) { $("#sheetContent").innerHTML = html; $("#sheet").classList.add("open"); }
+function closeS() { $("#sheet").classList.remove("open"); }
+$("#sheet").addEventListener("click", e => { if (e.target.id === "sheet") closeS(); });
+
+function openSupport() {
+  const url = "https://t.me/" + (S ? S.support : "Guest5214");
+  if (tg && tg.openTelegramLink) tg.openTelegramLink(url); else window.open(url, "_blank");
+}
+
+async function api(path, body = {}) {
+  if (DEMO) return path === "me" ? DEMO_DATA : { error: "Demo rejim: buyurtma va to'lov faqat Telegram ichida ishlaydi" };
+  try {
+    const r = await fetch(API_URL + "/api/" + path, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, init: tg.initData })
+    });
+    return await r.json();
+  } catch (e) { return { error: "Server bilan aloqa yo'q" }; }
+}
+
+async function load() {
+  S = await api("me");
+  if (!S || S.error) { $("#app").innerHTML = '<div class="card center">Xatolik: ' + esc(S && S.error || "server javob bermadi") + '<br>Botdan qayta oching.</div>'; return; }
+  render();
+}
+
+/* ---------- bosh sahifa ---------- */
+function render() {
+  const u = S.user;
+  $("#app").innerHTML = `
+  <div class="card hero">
+    <div class="top">
+      <div><b>${esc(u.name)}</b><div class="sub">${u.username ? "@" + esc(u.username) : "ID: " + u.id}</div></div>
+      <button class="btn sm" onclick="topup()">+ Balans</button>
+    </div>
+    <div class="sub" style="margin-top:16px">💰 Hamyon balansingiz</div>
+    <div class="big">${fm(u.balance).replace(" so'm", "")} <small>so'm</small></div>
+    <div class="sub" style="margin-top:6px">Buyurtmalar: ${S.orders.length}${DEMO ? " · DEMO rejim" : ""}</div>
+  </div>
+
+  <h3>🛒 Mahsulotlar</h3>
+  <div class="card item wide" onclick="openSupport()">
+    <div class="ic pink">💎</div><b>NFT IJARA</b>
+    <div class="sub">Kolleksion sovg'ani ijaraga oling ✨ (admin bilan bog'lanish)</div>
+  </div>
+  <div class="grid">
+    <div class="card item" onclick="robuxMenu()"><div class="ic pink">R</div><b>Robux</b><div class="sub">Usulni tanlang · akkaunt / kod</div></div>
+    <div class="card item" onclick="starsMenu()"><div class="ic">⭐</div><b>Telegram Stars</b><div class="sub">Darhol · username</div></div>
+    <div class="card item" onclick="premMenu()"><div class="ic blue">💠</div><b>Telegram Premium</b><div class="sub">3 / 6 / 12 oy</div></div>
+    <div class="card item" onclick="giftMenu()"><div class="ic">🎁</div><b>Sovg'a</b><div class="sub">Telegram sovg'asi</div></div>
+  </div>
+
+  <h3>⚡ Tezkor</h3>
+  <div class="grid">
+    <div class="card item" onclick="acc('p')"><div class="ic blue">👤</div><b>Hisobim</b><div class="sub">Balans · tarix · buyurtma</div></div>
+    <div class="card item" onclick="topup()"><div class="ic card-ic">💳</div><b>Balans to'ldirish</b><div class="sub">Karta · chek</div></div>
+    <div class="card item" onclick="earn()"><div class="ic green">💵</div><b>Pul ishlash</b><div class="sub">Taklif qiling — 1% ishlang</div></div>
+    <div class="card item" onclick="openSupport()"><div class="ic pink">💬</div><b>Yordam / Aloqa</b><div class="sub">@${esc(S.support)}</div></div>
+  </div>`;
+}
+
+const head = (ic, t, s) => `<div class="head"><div class="ic">${ic}</div><div><b>${t}</b><div class="sub">${s}</div></div></div>`;
+const opts = (list, fn) => `<div class="grid g3">` + list.map(x =>
+  `<div class="card item opt" onclick="${fn}('${x[0]}')"><b>${x[1]}</b><span class="sub">${x[2]}</span></div>`).join("") + `</div>`;
+
+/* ---------- Robux ---------- */
+function robuxMenu() {
+  openS(head("R", "Robux", "Usulni tanlang") +
+    `<button class="btn" onclick="robuxList('robux')">🎮 Akkauntga kirib (gamepass)</button>
+     <button class="btn ghost" onclick="robuxList('robux_code')">🔑 Kod orqali (akkauntsiz)</button>`);
+}
+function robuxList(kind) {
+  curKind = kind;
+  const c = S.catalog[kind];
+  openS(head("R", kind === "robux" ? "Robux" : "Robux (kod)", kind === "robux" ? "Akkaunt orqali" : "Kod orqali · akkauntga kirmasdan") +
+    opts(Object.entries(c).map(([a, p]) => [a, a + " Robux", fm(p)]), "pickRobux"));
+}
+function pickRobux(a) { buy(curKind, a); }
+
+/* ---------- Stars ---------- */
+function starsMenu() {
+  openS(head("⭐", "Telegram Stars", "Darhol · username") +
+    opts(S.catalog.stars.map(n => [n, n + " Stars", fm(n * S.catalog.star_price)]), "pickStars") +
+    `<button class="btn ghost" onclick="customStars()">✏️ Boshqa miqdor</button>`);
+}
+function pickStars(n) { buy("stars", n); }
+function customStars() {
+  openS(head("⭐", "Stars miqdori", "50 – 1 000 000") +
+    `<label>Nechta Stars?</label><input id="qty" type="number" inputmode="numeric" placeholder="masalan: 300">
+     <button class="btn" onclick="buy('stars', $('#qty').value)">Davom etish</button>`);
+}
+
+/* ---------- Premium / Sovg'a ---------- */
+function premMenu() {
+  openS(head("💠", "Telegram Premium", "3 / 6 / 12 oy") +
+    opts(Object.entries(S.catalog.premium).map(([m, p]) => [m, m + " oylik", fm(p)]), "pickPrem"));
+}
+function pickPrem(m) { buy("premium", m); }
+function giftMenu() {
+  openS(head("🎁", "Telegram sovg'asi", "@username'ga tushadi") + `<div class="grid g3">` +
+    S.catalog.gifts.map((g, i) => `<div class="card item opt emoji" onclick="buy('gift',${i})"><span>${g.e}</span><b>${g.s} ⭐</b><span class="sub">${fm(g.price)}</span></div>`).join("") + `</div>`);
+}
+
+/* ---------- sotib olish ---------- */
+function priceOf(kind, key) {
+  const c = S.catalog;
+  if (kind === "robux" || kind === "robux_code") return c[kind][key];
+  if (kind === "stars") return key * c.star_price;
+  if (kind === "premium") return c.premium[key];
+  return c.gifts[key].price;
+}
+const TITLES = { robux: "Robux (gamepass)", robux_code: "Robux (kod)", stars: "Telegram Stars", premium: "Telegram Premium", gift: "Telegram sovg'asi" };
+
+function buy(kind, key) {
+  key = Number(key);
+  if (kind === "stars" && !(key >= 50 && key <= 1000000)) return toast("50 dan 1 000 000 gacha kiriting");
+  const p = priceOf(kind, key), bal = S.user.balance, enough = bal >= p;
+  const needTarget = kind !== "robux_code";
+  const label = kind === "robux" ? "Roblox username" : "Telegram username (@ belgisiz)";
+  const sub = kind === "stars" ? key + " Stars" : kind.startsWith("robux") ? key + " Robux" : kind === "premium" ? key + " oy" : "Buyurtma";
+  openS(head("🧾", TITLES[kind], sub) +
+    `<div class="card">
+       <div class="row"><span class="sub">Narx</span><b>${fm(p)}</b></div>
+       <div class="row"><span class="sub">Balansingiz</span><b class="${enough ? "good" : "bad"}">${fm(bal)}</b></div>
+     </div>` +
+    (needTarget ? `<label>${label}</label><input id="target" placeholder="username" autocapitalize="off" autocomplete="off">`
+                : `<div class="sub" style="margin-top:12px">Kod buyurtma tasdiqlangach botga yuboriladi.</div>`) +
+    (enough ? `<button class="btn green" id="buyBtn" onclick="doBuy('${kind}',${key})">✅ Sotib olish</button>`
+            : `<button class="btn" onclick="topup()">💳 Balans to'ldirish</button>`));
+}
+async function doBuy(kind, key) {
+  const btn = $("#buyBtn"); btn.disabled = true;
+  const t = $("#target");
+  const r = await api("order", { kind, key, data: t ? t.value.trim().replace(/^@/, "") : "" });
+  btn.disabled = false;
+  if (r.error) return toast(r.error);
+  closeS(); toast("✅ Buyurtma #" + r.id + " qabul qilindi!"); load();
+}
+
+/* ---------- balans / hisob / referal ---------- */
+function topup() {
+  openS(head("💳", "Balans to'ldirish", "Karta orqali · chek") +
+    `<div class="card sub">💡 Summani kiriting — karta raqami botga yuboriladi. O'tkazgach chek rasmini botga yuboring, admin tasdiqlaydi.</div>
+     <label>Summa (so'm)</label><input id="amount" type="number" inputmode="numeric" placeholder="masalan: 50000">
+     <button class="btn green" id="topBtn" onclick="doTop()">Davom etish</button>
+     <button class="btn ghost" onclick="openSupport()">💬 Yordam</button>`);
+}
+async function doTop() {
+  const btn = $("#topBtn"); btn.disabled = true;
+  const r = await api("topup", { amount: $("#amount").value });
+  btn.disabled = false;
+  if (r.error) return toast(r.error);
+  openS(head("✅", "To'lov #" + r.id, "Botga qayting") +
+    `<div class="card"><div class="sub">Karta raqami</div><b style="font-size:20px">${esc(r.card)}</b></div>
+     <div class="sub" style="margin:12px 2px">Pulni o'tkazib, <b>chek rasmini botga</b> yuboring.</div>
+     <button class="btn" onclick="tg ? tg.close() : closeS()">Botga qaytish</button>`);
+}
+function acc(tab) {
+  const st = { ok: "✅ Bajarildi", no: "❌ Rad etildi", pending: "⏳ Kutilmoqda" };
+  const list = tab === "p" ? S.payments.map(x => ["Balans", x.date, x.amount, x.status]) : S.orders.map(x => [x.title, x.date, x.price, x.status]);
+  openS(head("👤", esc(S.user.name), "ID: " + S.user.id) +
+    `<div class="card hero" style="margin-bottom:12px"><div class="sub">Hozirgi balans</div><div class="big">${fm(S.user.balance)}</div></div>
+     <div class="tabs"><button class="btn ${tab === "p" ? "" : "ghost"}" onclick="acc('p')">💳 To'lovlar</button>
+     <button class="btn ${tab === "o" ? "" : "ghost"}" onclick="acc('o')">🧾 Buyurtmalar</button></div>` +
+    (list.length ? list.map(x => `<div class="card row" style="margin-top:8px"><div><b>${esc(x[0])}</b><div class="sub">${esc(x[1])} · ${fm(x[2])}</div></div><span class="tag ${x[3]}">${st[x[3]]}</span></div>`).join("")
+                 : `<div class="sub center" style="padding:18px">Hozircha bo'sh</div>`) +
+    `<button class="btn ghost" onclick="openSupport()">💬 Yordam / Aloqa</button>`);
+}
+function earn() {
+  openS(head("💵", "Pul ishlash", "Taklif qiling — 1% ishlang") +
+    `<div class="card sub">Do'stlaringiz balans to'ldirsa, sizga 1% tushadi. Bu pul alohida hisobda turadi.</div>
+     <h3>🔗 Havolangiz</h3><div class="card link">${esc(S.ref_link)}</div>
+     <button class="btn" onclick="copyRef()">Havolani nusxalash</button>
+     <div class="card row" style="margin-top:12px"><span>👥 Takliflar</span><b>${S.refs} ta</b></div>
+     <div class="card row" style="margin-top:8px"><span>💰 Referal hisob</span><b>${fm(S.user.ref_balance)}</b></div>`);
+}
+function copyRef() {
+  const done = () => toast("Nusxalandi ✅");
+  if (navigator.clipboard) navigator.clipboard.writeText(S.ref_link).then(done, () => prompt("Nusxalang:", S.ref_link));
+  else prompt("Nusxalang:", S.ref_link);
+}
+
+load();
+"""
+
+
+def page(body, ctype):
+    async def h(_):
+        return web.Response(text=body, content_type=ctype, charset="utf-8", headers={"Cache-Control": "no-cache"})
+    return h
+
+
+def make_app():
+    app = web.Application(middlewares=[cors])
+    app.add_routes([web.get("/", page(SITE_HTML, "text/html")), web.get("/index.html", page(SITE_HTML, "text/html")),
+                    web.get("/style.css", page(SITE_CSS, "text/css")), web.get("/script.js", page(SITE_JS, "application/javascript")),
+                    web.get("/health", health), web.post("/api/me", api_me),
+                    web.post("/api/order", api_order), web.post("/api/topup", api_topup)])
+    return app
+
+
 async def keep_alive():
     """Render bepul rejimida uxlab qolmasligi uchun o'zini har 10 daqiqada chaqiradi."""
     url = os.getenv("RENDER_EXTERNAL_URL")
@@ -343,11 +692,8 @@ async def main():
     if not TOKEN:
         raise SystemExit("BOT_TOKEN kiritilmagan (Render -> Environment).")
     if not WEBAPP_URL.startswith("https://"):
-        raise SystemExit("WEBAPP_URL kiritilmagan: Vercel sayt manzili (https://...) kerak.")
-    app = web.Application(middlewares=[cors])
-    app.add_routes([web.get("/", health), web.post("/api/me", api_me),
-                    web.post("/api/order", api_order), web.post("/api/topup", api_topup)])
-    runner = web.AppRunner(app)
+        raise SystemExit("Sayt manzili topilmadi. Render'da avtomatik bo'ladi; boshqa hostingda WEBAPP_URL=https://domen yozing.")
+    runner = web.AppRunner(make_app())
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     await bot.delete_webhook(drop_pending_updates=True)
