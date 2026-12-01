@@ -72,7 +72,7 @@ def q(sql, *a, one=False):
 
 def upsert_user(u, ref=None):
     row = q("SELECT * FROM users WHERE id=?", u["id"], one=True)
-    name = (u.get("first_name", "") + " " + u.get("last_name", "")).strip() or "User"
+    name = ((u.get("first_name") or "") + " " + (u.get("last_name") or "")).strip() or "User"
     if not row:
         ref = ref if ref and ref != u["id"] and q("SELECT 1 FROM users WHERE id=?", ref, one=True) else None
         q("INSERT INTO users(id,name,username,ref_by,created) VALUES(?,?,?,?,?)",
