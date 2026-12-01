@@ -1,17 +1,15 @@
 """
 UZB Donate — SAYT + BOT + API, hammasi BITTA main.py da.
-Alohida hosting/Vercel kerak emas: sayt shu serverning o'zidan beriladi.
 
 Render:  Build: pip install -r requirements.txt   |   Start: python main.py
 Environment Variables:
-    BOT_TOKEN       = @BotFather tokeni
-    ADMIN_IDS       = admin raqamli ID (vergul bilan bir nechta)
-    CARD            = karta raqami
-    PYTHON_VERSION  = 3.12.7
-    WEBAPP_URL      = (Render'da KERAK EMAS — avtomatik olinadi. Boshqa hostingda domen: https://...)
-    DB_PATH         = (ixtiyoriy) doimiy disk yo'li, masalan /data/donate.db
+    BOT_TOKEN     = @BotFather tokeni (YANGI token)
+    ADMIN_IDS     = admin raqamli ID (vergul bilan bir nechta)
+    CARD          = karta raqami
+    DATABASE_URL  = Neon (postgresql://...) — doimiy baza. Bo'lmasa SQLite ishlaydi (Render'da o'chib ketadi!)
+    WEBAPP_URL    = QO'YMANG (Render o'zi beradi). Eski Vercel manzili bo'lsa — o'chiring.
 """
-import asyncio, hashlib, hmac, json, os, random, re, shutil, sqlite3, time
+import asyncio, hashlib, hmac, json, math, os, re, sqlite3, time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl
 
@@ -22,7 +20,6 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo)
 
-# .env faylni o'qish (lokal sinov uchun; Render'da Environment ishlatiladi)
 if os.path.exists(".env"):
     for _l in open(".env", encoding="utf-8"):
         _l = _l.strip()
@@ -32,13 +29,14 @@ if os.path.exists(".env"):
 
 TOKEN = os.getenv("BOT_TOKEN", "")
 ADMINS = [int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x]
-WEBAPP_URL = (os.getenv("WEBAPP_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")  # Render o'zi beradi
-ORIGIN = os.getenv("ALLOWED_ORIGIN", WEBAPP_URL or "*")   # CORS: saytga ruxsat
+WEBAPP_URL = (os.getenv("WEBAPP_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
+ORIGIN = os.getenv("ALLOWED_ORIGIN", WEBAPP_URL or "*")
 CARD = os.getenv("CARD", "9860 0000 0000 0000")
+DATABASE_URL = os.getenv("DATABASE_URL", "")
 DB_PATH = os.getenv("DB_PATH", "donate.db")
 PORT = int(os.getenv("PORT", "8080"))
-SUPPORT = "Guest5214"          # yordam / aloqa / admin
-REF_PERCENT = 1                # referal foizi
+SUPPORT = "Guest5214"
+REF_PERCENT = 1
 STAR_PRICE, GIFT_STAR_PRICE = 200, 190
 
 ROBUX = {80: 14000, 160: 28000, 200: 36000, 240: 42000, 320: 56000, 500: 67000, 1000: 130000,
@@ -51,30 +49,86 @@ PREMIUM = {3: 160000, 6: 222000, 12: 403000}
 GIFTS = [("💝", 15), ("🧸", 15), ("🎁", 25), ("🌹", 25), ("🎂", 50), ("💐", 50),
          ("🚀", 50), ("🍾", 50), ("🏆", 100), ("💍", 100), ("💎", 100)]
 
-# ---------------------------------------------------------------- DB
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
-db.row_factory = sqlite3.Row
-db.executescript("""
-CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, username TEXT,
-  balance INTEGER DEFAULT 0, ref_balance INTEGER DEFAULT 0, ref_by INTEGER, created INTEGER);
-CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, amount INTEGER,
-  status TEXT DEFAULT 'pending', created INTEGER);
-CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, title TEXT,
-  price INTEGER, data TEXT, status TEXT DEFAULT 'pending', created INTEGER);
-""")
+# ---------------------------------------------------------------- DB (Postgres yoki SQLite)
+PG = DATABASE_URL.startswith("postgres")
 
 
-def q(sql, *a, one=False):
-    cur = db.execute(sql, a)
-    db.commit()
-    return (cur.fetchone() if one else cur.fetchall()) if sql.lstrip().upper().startswith("SELECT") else cur
+class Res:
+    def __init__(self, rows=None, rowcount=0, lastrowid=None):
+        self.rows, self.rowcount, self.lastrowid = rows, rowcount, lastrowid
+
+
+if PG:
+    import psycopg
+    from psycopg.rows import dict_row
+
+    _conn = None
+
+    def _c():
+        global _conn
+        if _conn is None or _conn.closed:
+            _conn = psycopg.connect(DATABASE_URL, autocommit=True, row_factory=dict_row)
+        return _conn
+
+    PG_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS users(id BIGINT PRIMARY KEY, name TEXT, username TEXT,
+      balance BIGINT DEFAULT 0, ref_balance BIGINT DEFAULT 0, ref_by BIGINT, created BIGINT);
+    CREATE TABLE IF NOT EXISTS payments(id SERIAL PRIMARY KEY, uid BIGINT, amount BIGINT,
+      status TEXT DEFAULT 'pending', created BIGINT);
+    CREATE TABLE IF NOT EXISTS orders(id SERIAL PRIMARY KEY, uid BIGINT, title TEXT,
+      price BIGINT, data TEXT, status TEXT DEFAULT 'pending', created BIGINT);
+    CREATE TABLE IF NOT EXISTS codes(id SERIAL PRIMARY KEY, kind TEXT, code TEXT,
+      used INTEGER DEFAULT 0, order_id INTEGER);
+    """
+    for stmt in PG_SCHEMA.split(";"):
+        if stmt.strip():
+            _c().execute(stmt)
+
+    def q(sql, *a, one=False):
+        s = sql.lstrip().upper()
+        sql2 = sql.replace("?", "%s")
+        if s.startswith("INSERT") and "RETURNING" not in s:
+            sql2 += " RETURNING id"
+        for attempt in (0, 1):
+            try:
+                cur = _c().execute(sql2, a)
+                break
+            except psycopg.OperationalError:
+                global _conn
+                _conn = None
+                if attempt:
+                    raise
+        if s.startswith("SELECT"):
+            return cur.fetchone() if one else cur.fetchall()
+        lid = cur.fetchone()["id"] if s.startswith("INSERT") else None
+        return Res(rowcount=cur.rowcount, lastrowid=lid)
+else:
+    db = sqlite3.connect(DB_PATH, check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, username TEXT,
+      balance INTEGER DEFAULT 0, ref_balance INTEGER DEFAULT 0, ref_by INTEGER, created INTEGER);
+    CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, amount INTEGER,
+      status TEXT DEFAULT 'pending', created INTEGER);
+    CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, title TEXT,
+      price INTEGER, data TEXT, status TEXT DEFAULT 'pending', created INTEGER);
+    CREATE TABLE IF NOT EXISTS codes(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, code TEXT,
+      used INTEGER DEFAULT 0, order_id INTEGER);
+    """)
+
+    def q(sql, *a, one=False):
+        cur = db.execute(sql, a)
+        db.commit()
+        if sql.lstrip().upper().startswith("SELECT"):
+            return cur.fetchone() if one else cur.fetchall()
+        return Res(rowcount=cur.rowcount, lastrowid=cur.lastrowid)
 
 
 def upsert_user(u, ref=None):
     row = q("SELECT * FROM users WHERE id=?", u["id"], one=True)
     name = ((u.get("first_name") or "") + " " + (u.get("last_name") or "")).strip() or "User"
     if not row:
-        ref = ref if ref and ref != u["id"] and q("SELECT 1 FROM users WHERE id=?", ref, one=True) else None
+        ref = ref if ref and ref != u["id"] and q("SELECT 1 AS x FROM users WHERE id=?", ref, one=True) else None
         q("INSERT INTO users(id,name,username,ref_by,created) VALUES(?,?,?,?,?)",
           u["id"], name, u.get("username"), ref, int(time.time()))
     else:
@@ -83,11 +137,11 @@ def upsert_user(u, ref=None):
 
 
 def fdate(ts):
-    return (datetime.fromtimestamp(ts, timezone.utc) + timedelta(hours=5)).strftime("%d.%m.%Y %H:%M")  # UTC+5
+    return (datetime.fromtimestamp(ts, timezone.utc) + timedelta(hours=5)).strftime("%d.%m.%Y %H:%M")
 
 
 def som(n):
-    return f"{n:,}".replace(",", " ") + " so'm"
+    return f"{int(n):,}".replace(",", " ") + " so'm"
 
 
 bot = Bot(TOKEN) if TOKEN else None
@@ -147,18 +201,19 @@ async def pay_cb(c: CallbackQuery):
     if c.from_user.id not in ADMINS:
         return await c.answer("Ruxsat yo'q", show_alert=True)
     _, act, pid = c.data.split(":")
-    p = q("SELECT * FROM payments WHERE id=?", int(pid), one=True)
-    if not p or p["status"] != "pending":
+    # bir marta bajarilishini kafolatlaymiz
+    new = "ok" if act == "ok" else "no"
+    r = q("UPDATE payments SET status=? WHERE id=? AND status='pending'", new, int(pid))
+    if r.rowcount == 0:
         return await c.answer("Allaqachon ko'rib chiqilgan", show_alert=True)
+    p = q("SELECT * FROM payments WHERE id=?", int(pid), one=True)
     if act == "ok":
-        q("UPDATE payments SET status='ok' WHERE id=?", p["id"])
         q("UPDATE users SET balance=balance+? WHERE id=?", p["amount"], p["uid"])
         u = q("SELECT * FROM users WHERE id=?", p["uid"], one=True)
         if u["ref_by"]:
             q("UPDATE users SET ref_balance=ref_balance+? WHERE id=?", p["amount"] * REF_PERCENT // 100, u["ref_by"])
         await bot.send_message(p["uid"], f"✅ Balansingiz <b>{som(p['amount'])}</b> ga to'ldirildi!", parse_mode="HTML")
     else:
-        q("UPDATE payments SET status='no' WHERE id=?", p["id"])
         await bot.send_message(p["uid"], f"❌ To'lov #{p['id']} rad etildi. Savol bo'lsa: @{SUPPORT}")
     await c.message.edit_caption(caption=(c.message.caption or "") + f"\n\n{'✅ Tasdiqlandi' if act == 'ok' else '❌ Rad etildi'}")
     await c.answer("Tayyor")
@@ -169,14 +224,14 @@ async def ord_cb(c: CallbackQuery):
     if c.from_user.id not in ADMINS:
         return await c.answer("Ruxsat yo'q", show_alert=True)
     _, act, oid = c.data.split(":")
-    o = q("SELECT * FROM orders WHERE id=?", int(oid), one=True)
-    if not o or o["status"] != "pending":
+    new = "ok" if act == "ok" else "no"
+    r = q("UPDATE orders SET status=? WHERE id=? AND status='pending'", new, int(oid))
+    if r.rowcount == 0:
         return await c.answer("Allaqachon ko'rib chiqilgan", show_alert=True)
+    o = q("SELECT * FROM orders WHERE id=?", int(oid), one=True)
     if act == "ok":
-        q("UPDATE orders SET status='ok' WHERE id=?", o["id"])
         await bot.send_message(o["uid"], f"✅ Buyurtma #{o['id']} ({o['title']}) bajarildi!")
     else:
-        q("UPDATE orders SET status='no' WHERE id=?", o["id"])
         q("UPDATE users SET balance=balance+? WHERE id=?", o["price"], o["uid"])
         await bot.send_message(o["uid"], f"❌ Buyurtma #{o['id']} bekor qilindi, {som(o['price'])} balansga qaytarildi.")
     await c.message.edit_text(c.message.html_text + f"\n\n{'✅ Bajarildi' if act == 'ok' else '❌ Bekor qilindi (qaytarildi)'}",
@@ -188,13 +243,15 @@ async def ord_cb(c: CallbackQuery):
 async def admin(m: Message):
     if m.from_user.id not in ADMINS:
         return
-    n = q("SELECT COUNT(*) c, COALESCE(SUM(balance),0) b FROM users", one=True)
-    pp = q("SELECT COUNT(*) c FROM payments WHERE status='pending'", one=True)["c"]
-    op = q("SELECT COUNT(*) c FROM orders WHERE status='pending'", one=True)["c"]
-    rev = q("SELECT COALESCE(SUM(price),0) s FROM orders WHERE status='ok'", one=True)["s"]
+    n = q("SELECT COUNT(*) AS c, COALESCE(SUM(balance),0) AS b FROM users", one=True)
+    pp = q("SELECT COUNT(*) AS c FROM payments WHERE status='pending'", one=True)["c"]
+    op = q("SELECT COUNT(*) AS c FROM orders WHERE status='pending'", one=True)["c"]
+    rev = q("SELECT COALESCE(SUM(price),0) AS s FROM orders WHERE status='ok'", one=True)["s"]
     await m.answer(f"🛠 <b>Admin panel</b>\n👥 Foydalanuvchilar: {n['c']}\n💰 Umumiy balans: {som(n['b'])}\n"
                    f"⏳ Kutilayotgan to'lovlar: {pp}\n⏳ Kutilayotgan buyurtmalar: {op}\n📈 Bajarilgan savdo: {som(rev)}\n\n"
-                   f"/addbalance ID SUMMA — balans qo'shish\n/broadcast MATN — hammaga xabar", parse_mode="HTML")
+                   f"/addbalance ID SUMMA — balans qo'shish\n/broadcast MATN — hammaga xabar\n"
+                   f"/stock — Robux kodlar ombori\n"
+                   f"/addcodes MIQDOR (keyingi qatorlarda kodlar) — kod qo'shish", parse_mode="HTML")
 
 
 @dp.message(Command("addbalance"))
@@ -208,6 +265,36 @@ async def addbalance(m: Message, command: CommandObject):
         await bot.send_message(uid, f"💰 Balansingiz {som(amt)} ga o'zgartirildi.")
     except Exception:
         await m.answer("Format: /addbalance 123456789 50000")
+
+
+@dp.message(Command("addcodes"))
+async def addcodes(m: Message, command: CommandObject):
+    """/addcodes 100
+    CODE1
+    CODE2   — 100 Robux kodlarini omborga qo'shadi"""
+    if m.from_user.id not in ADMINS:
+        return
+    try:
+        lines = [x.strip() for x in (command.args or "").splitlines() if x.strip()]
+        amount = int(lines[0].split()[0])
+        rest = lines[0].split()[1:] + lines[1:]
+        if amount not in ROBUX_CODE or not rest:
+            raise ValueError
+        for code in rest:
+            q("INSERT INTO codes(kind,code) VALUES(?,?)", f"robux_code:{amount}", code)
+        await m.answer(f"✅ {len(rest)} ta {amount} Robux kodi qo'shildi.")
+    except Exception:
+        await m.answer("Format:\n/addcodes 100\nKOD1\nKOD2\n\nMiqdor: " + ", ".join(map(str, ROBUX_CODE)))
+
+
+@dp.message(Command("stock"))
+async def stock(m: Message):
+    if m.from_user.id not in ADMINS:
+        return
+    rows = q("SELECT kind, COUNT(*) AS c FROM codes WHERE used=0 GROUP BY kind")
+    have = {r["kind"]: r["c"] for r in rows}
+    txt = "📦 <b>Robux kodlar ombori</b>\n" + "\n".join(f"{a} Robux: <b>{have.get(f'robux_code:{a}', 0)}</b> ta" for a in ROBUX_CODE)
+    await m.answer(txt, parse_mode="HTML")
 
 
 @dp.message(Command("broadcast"))
@@ -233,14 +320,12 @@ def verify(init):
         s = "\n".join(f"{k}={v}" for k, v in sorted(d.items()))
         key = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
         calc = hmac.new(key, s.encode(), hashlib.sha256).hexdigest()
-        age = time.time() - int(d["auth_date"])
-        print(f"VERIFY: hash_ok={hmac.compare_digest(calc, h)} age={age:.0f}s token_len={len(TOKEN)} token_prefix={TOKEN[:10]}", flush=True)
-        if hmac.compare_digest(calc, h) and age < 86400:
+        if hmac.compare_digest(calc, h) and time.time() - int(d["auth_date"]) < 86400:
             return json.loads(d["user"])
     except Exception:
-        import traceback
-        print("VERIFY ERROR:", traceback.format_exc(), flush=True)
+        pass
     return None
+
 
 def price_of(kind, key):
     try:
@@ -258,6 +343,32 @@ def price_of(kind, key):
     return None, None
 
 
+async def check_gamepass(target, robux):
+    """Gamepass havolasini tekshiradi. Qaytaradi: (xato_matni|None, izoh)."""
+    mt = re.search(r"(?:game-pass(?:es)?/|^)(\d{5,})", target)
+    if not mt:
+        return "Gamepass havolasi noto'g'ri. Misol: roblox.com/game-pass/12345678/nom", ""
+    gid = mt.group(1)
+    need = math.ceil(robux / 0.7)  # Roblox 30% oladi
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as ses:
+            async with ses.get(f"https://apis.roblox.com/game-passes/v1/game-passes/{gid}/product-info") as r:
+                if r.status == 404:
+                    return "Bunday gamepass topilmadi", ""
+                if r.status != 200:
+                    return None, f"⚠️ Roblox tekshiruvi ishlamadi (HTTP {r.status}), qo'lda tekshiring. Kerakli narx: {need}"
+                d = await r.json()
+        price = d.get("PriceInRobux")
+        if not d.get("IsForSale") or price is None:
+            return "Gamepass sotuvda emas (narxini qo'ying)", ""
+        if int(price) != need:
+            return f"Gamepass narxi {need} Robux bo'lishi kerak (hozir {price}). Roblox 30% oladi.", ""
+        owner = (d.get("Creator") or {}).get("Name", "?")
+        return None, f"✅ Gamepass #{gid}: narx {price} R, egasi {owner}"
+    except Exception:
+        return None, f"⚠️ Roblox tekshiruvi ishlamadi, qo'lda tekshiring. Kerakli narx: {need}"
+
+
 async def api_me(r):
     b = await r.json()
     tu = verify(b.get("init", ""))
@@ -269,13 +380,27 @@ async def api_me(r):
     ords = [dict(id=x["id"], title=x["title"], price=x["price"], status=x["status"], date=fdate(x["created"]))
             for x in q("SELECT * FROM orders WHERE uid=? ORDER BY id DESC LIMIT 30", u["id"])]
     me = await bot.get_me()
-    refs = q("SELECT COUNT(*) c FROM users WHERE ref_by=?", u["id"], one=True)["c"]
+    refs = q("SELECT COUNT(*) AS c FROM users WHERE ref_by=?", u["id"], one=True)["c"]
     return web.json_response(dict(
-        user=dict(id=u["id"], name=u["name"], username=u["username"], balance=u["balance"], ref_balance=u["ref_balance"]),
+        user=dict(id=u["id"], name=u["name"], username=u["username"], balance=int(u["balance"]), ref_balance=int(u["ref_balance"])),
         payments=pays, orders=ords, refs=refs, ref_link=f"https://t.me/{me.username}?start=ref{u['id']}",
         catalog=dict(robux=ROBUX, robux_code=ROBUX_CODE, stars=STARS, premium=PREMIUM,
                      gifts=[dict(e=e, s=s, price=s * GIFT_STAR_PRICE) for e, s in GIFTS], star_price=STAR_PRICE),
         support=SUPPORT, card=CARD))
+
+
+async def deliver_code(oid, uid, kind_key, title, price, u):
+    """Robux (kod): omborda kod bo'lsa — avtomatik yuboradi."""
+    q("UPDATE codes SET used=1, order_id=? WHERE id=(SELECT id FROM codes WHERE kind=? AND used=0 ORDER BY id LIMIT 1)",
+      oid, kind_key)
+    row = q("SELECT code FROM codes WHERE order_id=?", oid, one=True)
+    if not row:
+        return False
+    q("UPDATE orders SET status='ok', data=? WHERE id=?", "AVTO", oid)
+    await bot.send_message(uid, f"✅ Buyurtma #{oid} ({title}) tayyor!\n\n🔑 Kodingiz:\n<code>{row['code']}</code>\n\n"
+                                f"Kodni roblox.com/redeem sahifasida kiriting.", parse_mode="HTML")
+    await notify_admins(f"🤖 Avto-yetkazildi #{oid}: {title}\n{uname(u)}\n💵 {som(price)}")
+    return True
 
 
 async def api_order(r):
@@ -284,20 +409,39 @@ async def api_order(r):
     if not tu:
         return web.json_response({"error": "auth"}, status=401)
     u = upsert_user(tu)
-    price, title = price_of(b.get("kind"), b.get("key"))
-    target = str(b.get("data", "")).strip()[:100]
+    kind = b.get("kind")
+    price, title = price_of(kind, b.get("key"))
+    target = str(b.get("data", "")).strip()[:150]
     if not price:
         return web.json_response({"error": "Noto'g'ri mahsulot"})
-    if b["kind"] != "robux_code" and len(target) < 3:
-        return web.json_response({"error": "Username/akkaunt ma'lumotini kiriting"})
+    if kind != "robux_code" and len(target) < 3:
+        return web.json_response({"error": "Kerakli ma'lumotni kiriting"})
+
+    note = ""
+    if kind == "robux":
+        err, note = await check_gamepass(target, int(b["key"]))
+        if err:
+            return web.json_response({"error": err})
+    if kind == "robux_code":
+        have = q("SELECT COUNT(*) AS c FROM codes WHERE kind=? AND used=0", f"robux_code:{int(b['key'])}", one=True)["c"]
+        if not have:
+            return web.json_response({"error": "Bu kod hozir omborda yo'q. Boshqa miqdor tanlang yoki adminga yozing."})
+
     cur = q("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", price, u["id"], price)
     if cur.rowcount == 0:
         return web.json_response({"error": "Balans yetarli emas"})
-    oid = q("INSERT INTO orders(uid,title,price,data,created) VALUES(?,?,?,?,?)", u["id"], title, price, target, int(time.time())).lastrowid
+    oid = q("INSERT INTO orders(uid,title,price,data,created) VALUES(?,?,?,?,?)",
+            u["id"], title, price, target, int(time.time())).lastrowid
+
+    if kind == "robux_code":
+        if await deliver_code(oid, u["id"], f"robux_code:{int(b['key'])}", title, price, u):
+            return web.json_response({"ok": True, "id": oid})
+
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="✅ Bajarildi", callback_data=f"ord:ok:{oid}"),
         InlineKeyboardButton(text="❌ Bekor+qaytarish", callback_data=f"ord:no:{oid}")]])
-    await notify_admins(f"🛒 <b>Yangi buyurtma #{oid}</b>\n{uname(u)}\n📦 {title}\n💵 {som(price)}\n📝 Ma'lumot: <code>{target or '-'}</code>", kb)
+    await notify_admins(f"🛒 <b>Yangi buyurtma #{oid}</b>\n{uname(u)}\n📦 {title}\n💵 {som(price)}\n"
+                        f"📝 Ma'lumot: <code>{target or '-'}</code>\n{note}", kb)
     return web.json_response({"ok": True, "id": oid})
 
 
@@ -316,12 +460,6 @@ async def api_topup(r):
     await bot.send_message(u["id"], f"💳 To'lov #{pid}\nKarta: <code>{CARD}</code>\nSumma: <b>{som(amt)}</b>\n\n"
                                     f"O'tkazgach <b>chek rasmini shu yerga yuboring</b> 📸", parse_mode="HTML")
     return web.json_response({"ok": True, "id": pid, "card": CARD})
-
-
-# NOTE: "Avto-to'lov (HUMO)" uchun to'lov provayderi (Click/Payme/HUMO API) kerak.
-# Provayder callback'ida: q("UPDATE users SET balance=balance+? ...") chaqirib balansni avtomatik to'ldiring.
-
-
 
 
 @web.middleware
@@ -439,23 +577,18 @@ label{display:block;margin-top:12px;font-size:14px}
        padding:12px 18px;border-radius:14px;opacity:0;pointer-events:none;transition:.25s;z-index:30;max-width:90%;text-align:center}
 .toast.show{opacity:1;transform:translateX(-50%)}
 """
-SITE_JS = r"""/* ============ SOZLAMA ============
-   API_URL: bot/server manzili (masalan "https://xxxx.trycloudflare.com").
-   Sayt va API bir domenda bo'lsa, bo'sh qoldiring: "".
-=================================== */
-const API_URL = "";   // sayt va bot bir serverda — bo'sh qoladi
+SITE_JS = r"""const API_URL = "";   // sayt va bot bir serverda
 
 const tg = window.Telegram && window.Telegram.WebApp;
 if (tg) { tg.ready(); tg.expand(); }
-const DEMO = !tg || !tg.initData;   // Telegramdan tashqarida ochilsa — namuna (demo) rejim
+const DEMO = !tg || !tg.initData;
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fm = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " ") + " so'm";
-let S = null;       // server holati
+let S = null;
 let curKind = "robux";
 
-/* ---------- demo ma'lumot (faqat dizaynni ko'rish uchun) ---------- */
 const DEMO_DATA = {
   user: { id: 123456789, name: "Demo Foydalanuvchi", username: "demo_user", balance: 0, ref_balance: 0 },
   payments: [], orders: [], refs: 0,
@@ -472,10 +605,9 @@ const DEMO_DATA = {
   }
 };
 
-/* ---------- yordamchilar ---------- */
 function toast(msg) {
   const t = $("#toast"); t.textContent = msg; t.classList.add("show");
-  clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("show"), 2600);
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("show"), 3200);
 }
 function openS(html) { $("#sheetContent").innerHTML = html; $("#sheet").classList.add("open"); }
 function closeS() { $("#sheet").classList.remove("open"); }
@@ -493,7 +625,9 @@ async function api(path, body = {}) {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...body, init: tg.initData })
     });
-    return await r.json();
+    const txt = await r.text();
+    try { return JSON.parse(txt); }
+    catch { return { error: "Server xatosi (HTTP " + r.status + ")" }; }
   } catch (e) { return { error: "Server bilan aloqa yo'q" }; }
 }
 
@@ -503,7 +637,6 @@ async function load() {
   render();
 }
 
-/* ---------- bosh sahifa ---------- */
 function render() {
   const u = S.user;
   $("#app").innerHTML = `
@@ -523,7 +656,7 @@ function render() {
     <div class="sub">Kolleksion sovg'ani ijaraga oling ✨ (admin bilan bog'lanish)</div>
   </div>
   <div class="grid">
-    <div class="card item" onclick="robuxMenu()"><div class="ic pink">R</div><b>Robux</b><div class="sub">Usulni tanlang · akkaunt / kod</div></div>
+    <div class="card item" onclick="robuxMenu()"><div class="ic pink">R</div><b>Robux</b><div class="sub">Usulni tanlang · gamepass / kod</div></div>
     <div class="card item" onclick="starsMenu()"><div class="ic">⭐</div><b>Telegram Stars</b><div class="sub">Darhol · username</div></div>
     <div class="card item" onclick="premMenu()"><div class="ic blue">💠</div><b>Telegram Premium</b><div class="sub">3 / 6 / 12 oy</div></div>
     <div class="card item" onclick="giftMenu()"><div class="ic">🎁</div><b>Sovg'a</b><div class="sub">Telegram sovg'asi</div></div>
@@ -542,21 +675,19 @@ const head = (ic, t, s) => `<div class="head"><div class="ic">${ic}</div><div><b
 const opts = (list, fn) => `<div class="grid g3">` + list.map(x =>
   `<div class="card item opt" onclick="${fn}('${x[0]}')"><b>${x[1]}</b><span class="sub">${x[2]}</span></div>`).join("") + `</div>`;
 
-/* ---------- Robux ---------- */
 function robuxMenu() {
   openS(head("R", "Robux", "Usulni tanlang") +
-    `<button class="btn" onclick="robuxList('robux')">🎮 Akkauntga kirib (gamepass)</button>
-     <button class="btn ghost" onclick="robuxList('robux_code')">🔑 Kod orqali (akkauntsiz)</button>`);
+    `<button class="btn" onclick="robuxList('robux')">🎮 Gamepass orqali</button>
+     <button class="btn ghost" onclick="robuxList('robux_code')">🔑 Kod orqali (avtomatik, akkauntsiz)</button>`);
 }
 function robuxList(kind) {
   curKind = kind;
   const c = S.catalog[kind];
-  openS(head("R", kind === "robux" ? "Robux" : "Robux (kod)", kind === "robux" ? "Akkaunt orqali" : "Kod orqali · akkauntga kirmasdan") +
+  openS(head("R", kind === "robux" ? "Robux" : "Robux (kod)", kind === "robux" ? "Gamepass orqali" : "Kod orqali · darhol") +
     opts(Object.entries(c).map(([a, p]) => [a, a + " Robux", fm(p)]), "pickRobux"));
 }
 function pickRobux(a) { buy(curKind, a); }
 
-/* ---------- Stars ---------- */
 function starsMenu() {
   openS(head("⭐", "Telegram Stars", "Darhol · username") +
     opts(S.catalog.stars.map(n => [n, n + " Stars", fm(n * S.catalog.star_price)]), "pickStars") +
@@ -569,7 +700,6 @@ function customStars() {
      <button class="btn" onclick="buy('stars', $('#qty').value)">Davom etish</button>`);
 }
 
-/* ---------- Premium / Sovg'a ---------- */
 function premMenu() {
   openS(head("💠", "Telegram Premium", "3 / 6 / 12 oy") +
     opts(Object.entries(S.catalog.premium).map(([m, p]) => [m, m + " oylik", fm(p)]), "pickPrem"));
@@ -580,7 +710,6 @@ function giftMenu() {
     S.catalog.gifts.map((g, i) => `<div class="card item opt emoji" onclick="buy('gift',${i})"><span>${g.e}</span><b>${g.s} ⭐</b><span class="sub">${fm(g.price)}</span></div>`).join("") + `</div>`);
 }
 
-/* ---------- sotib olish ---------- */
 function priceOf(kind, key) {
   const c = S.catalog;
   if (kind === "robux" || kind === "robux_code") return c[kind][key];
@@ -595,15 +724,18 @@ function buy(kind, key) {
   if (kind === "stars" && !(key >= 50 && key <= 1000000)) return toast("50 dan 1 000 000 gacha kiriting");
   const p = priceOf(kind, key), bal = S.user.balance, enough = bal >= p;
   const needTarget = kind !== "robux_code";
-  const label = kind === "robux" ? "Roblox username" : "Telegram username (@ belgisiz)";
+  const label = kind === "robux" ? "Gamepass havolasi" : "Telegram username (@ belgisiz)";
+  const ph = kind === "robux" ? "roblox.com/game-pass/12345678/..." : "username";
+  const hint = kind === "robux"
+    ? `<div class="sub" style="margin-top:10px">⚠️ Gamepass narxini <b>${Math.ceil(key / 0.7)} Robux</b> qilib qo'ying (Roblox 30% oladi) va sotuvda bo'lsin.</div>` : "";
   const sub = kind === "stars" ? key + " Stars" : kind.startsWith("robux") ? key + " Robux" : kind === "premium" ? key + " oy" : "Buyurtma";
   openS(head("🧾", TITLES[kind], sub) +
     `<div class="card">
        <div class="row"><span class="sub">Narx</span><b>${fm(p)}</b></div>
        <div class="row"><span class="sub">Balansingiz</span><b class="${enough ? "good" : "bad"}">${fm(bal)}</b></div>
-     </div>` +
-    (needTarget ? `<label>${label}</label><input id="target" placeholder="username" autocapitalize="off" autocomplete="off">`
-                : `<div class="sub" style="margin-top:12px">Kod buyurtma tasdiqlangach botga yuboriladi.</div>`) +
+     </div>` + hint +
+    (needTarget ? `<label>${label}</label><input id="target" placeholder="${ph}" autocapitalize="off" autocomplete="off">`
+                : `<div class="sub" style="margin-top:12px">Kod to'lovdan so'ng darhol botga yuboriladi.</div>`) +
     (enough ? `<button class="btn green" id="buyBtn" onclick="doBuy('${kind}',${key})">✅ Sotib olish</button>`
             : `<button class="btn" onclick="topup()">💳 Balans to'ldirish</button>`));
 }
@@ -616,7 +748,6 @@ async function doBuy(kind, key) {
   closeS(); toast("✅ Buyurtma #" + r.id + " qabul qilindi!"); load();
 }
 
-/* ---------- balans / hisob / referal ---------- */
 function topup() {
   openS(head("💳", "Balans to'ldirish", "Karta orqali · chek") +
     `<div class="card sub">💡 Summani kiriting — karta raqami botga yuboriladi. O'tkazgach chek rasmini botga yuboring, admin tasdiqlaydi.</div>
@@ -687,7 +818,7 @@ async def keep_alive():
         while True:
             await asyncio.sleep(600)
             try:
-                await ses.get(url)
+                await ses.get(url + "/health")
             except Exception:
                 pass
 
@@ -703,7 +834,7 @@ async def main():
     await bot.delete_webhook(drop_pending_updates=True)
     await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="🛍 Do'kon", web_app=WebAppInfo(url=WEBAPP_URL)))
     asyncio.create_task(keep_alive())
-    print(f"✅ Bot ishga tushdi | API port {PORT} | Sayt: {WEBAPP_URL}")
+    print(f"✅ Bot ishga tushdi | port {PORT} | Sayt: {WEBAPP_URL} | Baza: {'Postgres' if PG else 'SQLite (DOIMIY EMAS!)'}")
     await dp.start_polling(bot)
 
 
