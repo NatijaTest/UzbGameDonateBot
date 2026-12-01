@@ -232,11 +232,15 @@ def verify(init):
         h = d.pop("hash")
         s = "\n".join(f"{k}={v}" for k, v in sorted(d.items()))
         key = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
-        if hmac.compare_digest(hmac.new(key, s.encode(), hashlib.sha256).hexdigest(), h) and time.time() - int(d["auth_date"]) < 86400:
+        calc = hmac.new(key, s.encode(), hashlib.sha256).hexdigest()
+        age = time.time() - int(d["auth_date"])
+        print(f"VERIFY: hash_ok={hmac.compare_digest(calc, h)} age={age:.0f}s token_len={len(TOKEN)} token_prefix={TOKEN[:10]}", flush=True)
+        if hmac.compare_digest(calc, h) and age < 86400:
             return json.loads(d["user"])
     except Exception:
-        pass
-
+        import traceback
+        print("VERIFY ERROR:", traceback.format_exc(), flush=True)
+    return None
 
 def price_of(kind, key):
     try:
